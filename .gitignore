@@ -1,0 +1,5 @@
+# Build output and packages (the exe is published as a GitHub Release instead)
+*.exe
+*.zip
+*.pdb
+out.txt

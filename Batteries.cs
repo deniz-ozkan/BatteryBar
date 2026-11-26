@@ -241,16 +241,19 @@ namespace BatteryBar
             }
         }
 
-        // Only trusts two matching answers, so a stray reply can't poison the cache. A device that is just
-        // waking up often misses the first request, hence the few retries.
-        public byte FeatureIndex(byte dev, ushort feature)
+        // Returns the feature's index, 0 if the device doesn't support it, or -1 if the device never answered
+        // (empty slot or asleep). Only trusts two matching answers, so a stray reply can't poison the cache;
+        // a device that is just waking up often misses the first request, hence the retries.
+        public int FeatureIndex(byte dev, ushort feature)
         {
             var p = new byte[] { (byte)(feature >> 8), (byte)feature };
             int last = -1, misses = 0;
+            bool answered = false;
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 var r = Request(dev, 0, 0, p, 800);
-                if (r == null) { if (++misses >= 2) return 0; continue; } // empty slot or device asleep
+                if (r == null) { if (++misses >= 2) return answered ? 0 : -1; continue; }
+                answered = true;
                 if (r[0] == 0) return 0;                                 // feature not supported
                 if (r[0] == last) return r[0];
                 last = r[0];
@@ -261,32 +264,73 @@ namespace BatteryBar
 
     static class LogitechBatteries
     {
-        class Info { public string Name; public Kind Kind; public byte UnifiedIdx, LegacyIdx; }
-        static Dictionary<string, Info> cache = new Dictionary<string, Info>();
+        // Battery features, in order of preference:
+        //   0x1004 UNIFIED_BATTERY  - percentage (MX series, newer G series)
+        //   0x1000 BATTERY_STATUS   - percentage (older devices)
+        //   0x1001 BATTERY_VOLTAGE  - millivolts only (many G / Lightspeed devices, e.g. G915); % is estimated
+        enum Source { Unified, Status, Voltage }
+        class Info { public string Name; public Kind Kind; public Source Source; public byte Idx; }
 
-        static Info Probe(HidPP hid, byte dev)
+        const byte Wired = 0xFF;    // device index of a device connected directly by USB (no receiver)
+        static Dictionary<string, Info> cache = new Dictionary<string, Info>();
+        static Dictionary<string, DateTime> wiredMiss = new Dictionary<string, DateTime>(); // interfaces where index 0xFF didn't answer
+
+        // Li-ion discharge curve used to turn BATTERY_VOLTAGE millivolts into a percentage
+        // (same reference points Solaar uses for Logitech devices), linearly interpolated.
+        static readonly int[,] VoltCurve = {
+            { 4186, 100 }, { 4067, 90 }, { 3989, 80 }, { 3922, 70 }, { 3859, 60 }, { 3811, 50 }, { 3778, 40 },
+            { 3751, 30 }, { 3717, 20 }, { 3671, 10 }, { 3646, 5 }, { 3579, 2 }, { 3500, 0 } };
+
+        internal static int VoltageToPercent(int mv)
         {
-            byte uni = hid.FeatureIndex(dev, 0x1004);
-            byte legacy = uni == 0 ? hid.FeatureIndex(dev, 0x1000) : (byte)0;
-            if (uni == 0 && legacy == 0) return null;
-            var info = new Info { UnifiedIdx = uni, LegacyIdx = legacy, Kind = Kind.Other, Name = "Logitech" };
-            byte nameIdx = hid.FeatureIndex(dev, 0x0005);
-            if (nameIdx != 0)
+            if (mv >= VoltCurve[0, 0]) return 100;
+            for (int i = 1; i < VoltCurve.GetLength(0); i++)
             {
-                var cnt = hid.Request(dev, nameIdx, 0, null, 400);
+                if (mv < VoltCurve[i, 0]) continue;
+                int v0 = VoltCurve[i, 0], v1 = VoltCurve[i - 1, 0], p0 = VoltCurve[i, 1], p1 = VoltCurve[i - 1, 1];
+                return p0 + (int)Math.Round((mv - v0) * (double)(p1 - p0) / (v1 - v0));
+            }
+            return 0;
+        }
+
+        static string DevName(byte dev) { return dev == Wired ? "wired" : "dev" + dev; }
+
+        // answered = false means nothing replied at all (empty slot or device asleep).
+        static Info Probe(HidPP hid, byte dev, Action<string> log, out bool answered)
+        {
+            answered = false;
+            int uni = hid.FeatureIndex(dev, 0x1004);
+            if (uni < 0) return null;                       // no reply: don't ask anything else
+            answered = true;
+            int status = uni == 0 ? hid.FeatureIndex(dev, 0x1000) : 0;
+            int volt = uni == 0 && status <= 0 ? hid.FeatureIndex(dev, 0x1001) : 0;
+            if (log != null) log(string.Format("LOGI {0} features: 1004(unified)={1} 1000(status)={2} 1001(voltage)={3}",
+                DevName(dev), uni, Math.Max(status, 0), Math.Max(volt, 0)));
+
+            var info = new Info { Kind = Kind.Other, Name = "Logitech" };
+            if (uni > 0) { info.Source = Source.Unified; info.Idx = (byte)uni; }
+            else if (status > 0) { info.Source = Source.Status; info.Idx = (byte)status; }
+            else if (volt > 0) { info.Source = Source.Voltage; info.Idx = (byte)volt; }
+            else return null;                               // device present but reports no battery
+
+            int nameIdx = hid.FeatureIndex(dev, 0x0005);
+            if (nameIdx > 0)
+            {
+                byte ni = (byte)nameIdx;
+                var cnt = hid.Request(dev, ni, 0, null, 400);
                 if (cnt != null)
                 {
                     var sb = new StringBuilder();
                     while (sb.Length < cnt[0])
                     {
-                        var part = hid.Request(dev, nameIdx, 1, new byte[] { (byte)sb.Length }, 400);
+                        var part = hid.Request(dev, ni, 1, new byte[] { (byte)sb.Length }, 400);
                         if (part == null) break;
                         int take = Math.Min(16, cnt[0] - sb.Length);
                         sb.Append(Encoding.ASCII.GetString(part, 0, take));
                     }
                     if (sb.Length > 0) info.Name = sb.ToString().TrimEnd('\0');
                 }
-                var t = hid.Request(dev, nameIdx, 2, null, 400);
+                var t = hid.Request(dev, ni, 2, null, 400);
                 if (t != null)
                 {
                     if (t[0] == 0 || t[0] == 2) info.Kind = Kind.Keyboard;
@@ -297,6 +341,43 @@ namespace BatteryBar
             return info;
         }
 
+        static bool Read(HidPP hid, byte dev, Info info, Action<string> log, out int pct, out bool charging)
+        {
+            pct = -1; charging = false;
+            for (int attempt = 0; attempt < 2; attempt++) // a just-woken device often misses the first request
+            {
+                if (info.Source == Source.Unified)
+                {
+                    var r = hid.Request(dev, info.Idx, 1, null, 500);
+                    if (r == null || r[0] > 100 || r[2] > 7 || (r[1] & (r[1] - 1)) != 0 || r[1] > 8) continue;
+                    pct = r[0];
+                    if (pct == 0) // device only reports coarse levels
+                        pct = (r[1] & 8) != 0 ? 100 : (r[1] & 4) != 0 ? 50 : (r[1] & 2) != 0 ? 20 : (r[1] & 1) != 0 ? 5 : -1;
+                    charging = r[2] == 1 || r[2] == 2;
+                }
+                else if (info.Source == Source.Status)
+                {
+                    var r = hid.Request(dev, info.Idx, 0, null, 500);
+                    if (r == null || r[0] > 100) continue;
+                    pct = r[0];
+                    charging = r[2] >= 1 && r[2] <= 2;
+                }
+                else
+                {
+                    // getBatteryInfo: [0..1] millivolts (big-endian), [2] flags; bit 7 = external power / charging
+                    var r = hid.Request(dev, info.Idx, 0, null, 500);
+                    if (r == null) continue;
+                    int mv = (r[0] << 8) | r[1];
+                    if (mv < 3000 || mv > 4500) continue;  // implausible for a Li-ion cell
+                    pct = VoltageToPercent(mv);
+                    charging = (r[2] & 0x80) != 0;
+                    if (log != null) log(string.Format("LOGI {0} voltage={1} mV flags=0x{2:X2}", DevName(dev), mv, r[2]));
+                }
+                if (pct >= 0) return true;
+            }
+            return false;
+        }
+
         public static List<DeviceBattery> Scan(Action<string> log)
         {
             var result = new List<DeviceBattery>();
@@ -305,42 +386,37 @@ namespace BatteryBar
             {
                 foreach (var hid in hids)
                 {
-                    for (byte dev = 1; dev <= 6; dev++)
+                    bool anyAnswer = false;
+                    // Receiver slots 1-6; then index 0xFF for a device plugged in by cable, only if no slot answered.
+                    // A wired-index miss is remembered for 10 minutes so idle receivers don't pay for it every scan.
+                    var slots = new List<byte> { 1, 2, 3, 4, 5, 6, Wired };
+                    foreach (byte dev in slots)
                     {
+                        if (dev == Wired)
+                        {
+                            DateTime missAt;
+                            if (anyAnswer || (wiredMiss.TryGetValue(hid.Path, out missAt) && DateTime.Now - missAt < TimeSpan.FromMinutes(10))) continue;
+                        }
                         string key = "logi:" + hid.Path + "#" + dev;
                         Info info;
                         if (!cache.TryGetValue(key, out info) || info == null)
                         {
-                            info = Probe(hid, dev);
+                            bool answered;
+                            info = Probe(hid, dev, log, out answered);
+                            if (answered) anyAnswer = true;
+                            else if (dev == Wired) wiredMiss[hid.Path] = DateTime.Now;
                             if (info == null)
                             {
-                                if (log != null) log(string.Format("LOGI dev{0} no answer", dev));
+                                if (log != null) log(string.Format("LOGI {0} {1}", DevName(dev), answered ? "has no battery feature" : "no answer"));
                                 continue;
                             }
                             if (info.Kind != Kind.Other) cache[key] = info; // incomplete probe (device asleep) -> retry next round
                         }
-                        int pct = -1; bool charging = false;
-                        for (int attempt = 0; attempt < 2 && pct < 0; attempt++) // a just-woken device often misses the first request
-                        {
-                        if (info.UnifiedIdx != 0)
-                        {
-                            var r = hid.Request(dev, info.UnifiedIdx, 1, null, 500);
-                            bool sane = r != null && r[0] <= 100 && r[2] <= 7 && (r[1] & (r[1] - 1)) == 0 && r[1] <= 8;
-                            if (sane)
-                            {
-                                pct = r[0];
-                                if (pct == 0) // device only reports levels
-                                    pct = (r[1] & 8) != 0 ? 100 : (r[1] & 4) != 0 ? 50 : (r[1] & 2) != 0 ? 20 : (r[1] & 1) != 0 ? 5 : -1;
-                                charging = r[2] == 1 || r[2] == 2;
-                            }
-                        }
-                        else
-                        {
-                            var r = hid.Request(dev, info.LegacyIdx, 0, null, 500);
-                            if (r != null) { pct = r[0]; charging = r[2] >= 1 && r[2] <= 2; }
-                        }
-                        }
-                        if (log != null) log(string.Format("LOGI dev{0} {1,-24} battery={2}% charging={3}", dev, info.Name, pct, charging));
+                        else anyAnswer = true;
+
+                        int pct; bool charging;
+                        Read(hid, dev, info, log, out pct, out charging);
+                        if (log != null) log(string.Format("LOGI {0} {1,-24} battery={2}% charging={3} source={4}", DevName(dev), info.Name, pct, charging, info.Source));
                         if (pct < 0) continue;
                         result.Add(new DeviceBattery { Key = key, Name = info.Name, Kind = info.Kind, Percent = pct, Charging = charging, Updated = DateTime.Now });
                     }

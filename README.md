@@ -7,7 +7,9 @@ A tiny Windows 11 taskbar widget that shows the battery level of your Bluetooth 
 ```
 
 - **Bluetooth (BLE and classic)** devices are read from the battery value Windows already keeps for them.
-- **Logitech receiver** devices (e.g. MX Master 3S on Bolt) are queried directly over HID++ 2.0 (`UNIFIED_BATTERY` 0x1004, with a fallback to `BATTERY_STATUS` 0x1000).
+- **Logitech** devices on a Bolt / Unifying / Lightspeed receiver (e.g. MX Master 3S, G502, G915), or plugged in by cable, are queried directly over HID++ 2.0. Supported battery features, in order of preference:
+  - `UNIFIED_BATTERY` (0x1004) and `BATTERY_STATUS` (0x1000) report a percentage.
+  - `BATTERY_VOLTAGE` (0x1001), used by many G / Lightspeed devices, reports millivolts; the percentage is estimated from a Li-ion discharge curve, so it can read a little high while charging.
 - Works with horizontal and vertical (left/right) taskbars, light and dark theme, and per-monitor DPI.
 - Minimal: no installer, no tray icon, no dependencies — a single ~35 KB exe built with the C# compiler that ships with Windows.
 
@@ -63,7 +65,7 @@ Rename the running `BatteryBar.exe` (e.g. to `BatteryBar.old.exe`) and copy the 
 
 `%TEMP%\BatteryBar.log` records starts, exit reasons and unexpected errors. Settings live in `HKCU\Software\BatteryBar`.
 
-`BatteryBar.exe --probe out.txt` writes a one-off diagnostic of every device it finds.
+`BatteryBar.exe --probe out.txt` writes a one-off diagnostic of every device it finds, including which HID++ battery features each Logitech device supports (and the raw voltage for voltage-based devices). If a Logitech device is missing, this output shows why.
 
 ## License
 
